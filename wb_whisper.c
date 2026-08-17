@@ -29,7 +29,10 @@ static int write_wav(const char *path, const int16_t *pcm, size_t nframes, int s
     if (!pcm || nframes == 0) return -1;
 
     FILE *f = fopen(path, "wb");
-    if (!f) return -1;
+    if (!f) {
+        fprintf(stderr, "wb_whisper: fopen %s: %s\n", path, strerror(errno));
+        return -1;
+    }
 
     /* RIFF header */
     fwrite("RIFF", 1, 4, f);
@@ -37,15 +40,15 @@ static int write_wav(const char *path, const int16_t *pcm, size_t nframes, int s
     fwrite(&chunk_size, 4, 1, f);
     fwrite("WAVE", 1, 4, f);
 
-    /* fmt chunk (PCM, 1 channel, 16-bit) */
+    /* fmt chunk */
     fwrite("fmt ", 1, 4, f);
     uint32_t fmt_size = 16;
     fwrite(&fmt_size, 4, 1, f);
     uint16_t audio_fmt = 1;       /* PCM */
     uint16_t channels = 1;
     uint32_t sample_rate = (uint32_t)sr;
-    uint32_t byte_rate = sample_rate * channels * 2;
-    uint16_t block_align = channels * 2;
+    uint32_t byte_rate = sample_rate * 2;
+    uint16_t block_align = 2;
     uint16_t bits_per_sample = 16;
 
     fwrite(&audio_fmt, 2, 1, f);
@@ -70,14 +73,16 @@ static int write_wav(const char *path, const int16_t *pcm, size_t nframes, int s
 }
 
 /* Run whisper-cli on a WAV file and return the transcript text (malloc'd).
- * The .txt output goes to /tmp/wb_whisper_out.txt; we read it and clean up. */
+ * The .txt output goes to /tmp/wb_whisper_out.txt; we read it and clean up.
+ * NOTE: whisper-cli requires -otxt -osrt flags to produce output files on
+ * some versions. Without them, only stdout text is produced. */
 static char *run_whisper(const char *wav_path, const char *model_path,
                          const char *cli_path) {
-    /* Build command. Use absolute paths. -nt = no timestamps (cleaner text).
-     * -of = output file prefix (without extension). */
+    /* Build command with explicit output flags for reliability.
+     * -nt = no timestamps (cleaner text). -of = output prefix. */
     char cmd[2048];
     int n = snprintf(cmd, sizeof(cmd),
-             "\"%s\" -m \"%s\" -f \"%s\" -t 4 -nt -of /tmp/wb_whisper_out > /dev/null 2>&1",
+             "\"%s\" -m \"%s\" -f \"%s\" -t 4 -nt -otxt -osrt -of /tmp/wb_whisper_out > /dev/null 2>&1",
              cli_path, model_path, wav_path);
     if (n < 0 || (size_t)n >= sizeof(cmd)) {
         return strdup("[command too long]");
