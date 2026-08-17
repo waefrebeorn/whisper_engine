@@ -3,8 +3,7 @@ CFLAGS  ?= -std=c11 -O2 -Wall -Wextra
 WHISPER_CLI ?= /Users/waefrebeorn/whisper.cpp/build/bin/whisper-cli
 WHISPER_MODEL ?= /Users/waefrebeorn/whisper.cpp/models/ggml-tiny.en-q5_1.bin
 
-# The whisper-cli binary path is baked into wb_whisper.c at compile time
-# via -DWHISPER_CLI="..." -DWHISPER_MODEL="..." if you want to override.
+# Paths baked into wb_whisper.h as defaults; override via -D if needed.
 
 all: wb_whisper_test
 

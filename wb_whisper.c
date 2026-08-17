@@ -1,7 +1,10 @@
 /* wb_whisper.c — C11 ASR slot wrapper around whisper-cli.
- * Implements the distiller-c11 ai.c/ai.h ASR pattern.
- * The recognizer shells out to whisper-cli to transcribe a temp WAV.
- * Requires -otxt -osrt flags for whisper-cli to produce output files.
+ *
+ * Implements the distiller-c11 ai.c/ai.h ASR pattern:
+ *   asr_create / asr_feed / asr_transcribe / asr_free
+ *
+ * The recognizer callback shells out to whisper-cli to transcribe
+ * a temp WAV file. Caller frees the returned string.
  */
 
 #include "wb_whisper.h"
@@ -10,10 +13,6 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
-
-#ifndef WHISPER_TMP
-#define WHISPER_TMP "/tmp/wb_whisper_tmp.wav"
-#endif
 
 struct wb_whisper_asr {
     char *model_path;
@@ -25,79 +24,100 @@ struct wb_whisper_asr {
     char *last_transcript;
 };
 
-static int write_wav(const char *path, const int16_t *pcm,
-                     size_t nframes, int sr) {
-    if (!pcm || nframes == 0 || nframes > 10000000) return -1;
-    size_t data_bytes = nframes * 2;
-    if (data_bytes / 2 != nframes) return -1;
+/* Write mono 16-bit PCM as WAV. Returns 0 on success. */
+static int write_wav(const char *path, const int16_t *pcm, size_t nframes, int sr) {
+    if (!pcm || nframes == 0) return -1;
 
     FILE *f = fopen(path, "wb");
-    if (!f) {
-        fprintf(stderr, "wb_whisper: fopen %s: %s\n", path, strerror(errno));
+    if (!f) return -1;
+
+    /* RIFF header */
+    fwrite("RIFF", 1, 4, f);
+    uint32_t chunk_size = 36 + (uint32_t)nframes * 2;
+    fwrite(&chunk_size, 4, 1, f);
+    fwrite("WAVE", 1, 4, f);
+
+    /* fmt chunk (PCM, 1 channel, 16-bit) */
+    fwrite("fmt ", 1, 4, f);
+    uint32_t fmt_size = 16;
+    fwrite(&fmt_size, 4, 1, f);
+    uint16_t audio_fmt = 1;       /* PCM */
+    uint16_t channels = 1;
+    uint32_t sample_rate = (uint32_t)sr;
+    uint32_t byte_rate = sample_rate * channels * 2;
+    uint16_t block_align = channels * 2;
+    uint16_t bits_per_sample = 16;
+
+    fwrite(&audio_fmt, 2, 1, f);
+    fwrite(&channels, 2, 1, f);
+    fwrite(&sample_rate, 4, 1, f);
+    fwrite(&byte_rate, 4, 1, f);
+    fwrite(&block_align, 2, 1, f);
+    fwrite(&bits_per_sample, 2, 1, f);
+
+    /* data chunk */
+    fwrite("data", 1, 4, f);
+    uint32_t data_size = (uint32_t)nframes * 2;
+    fwrite(&data_size, 4, 1, f);
+    size_t written = fwrite(pcm, 2, nframes, f);
+    if (written != nframes) {
+        fclose(f);
         return -1;
     }
 
-    uint8_t hdr[44];
-    uint32_t chunk_size = 36 + (uint32_t)data_bytes;
-    uint32_t byte_rate = (uint32_t)sr * 2;
-
-    memcpy(hdr, "RIFF", 4);
-    memcpy(hdr+4, &chunk_size, 4);
-    memcpy(hdr+8, "WAVE", 4);
-    memcpy(hdr+12, "fmt ", 4);
-    memcpy(hdr+16, &(uint32_t){16}, 4);
-    memcpy(hdr+20, &(uint16_t){1}, 2);
-    memcpy(hdr+22, &(uint16_t){1}, 2);
-    memcpy(hdr+24, &(uint32_t){sr}, 4);
-    memcpy(hdr+28, &byte_rate, 4);
-    memcpy(hdr+32, &(uint16_t){2}, 2);
-    memcpy(hdr+34, &(uint16_t){16}, 2);
-    memcpy(hdr+36, "data", 4);
-    memcpy(hdr+40, &data_bytes, 4);
-
-    if (fwrite(hdr, 1, 44, f) != 44) {
-        fclose(f); return -1;
-    }
-    size_t w = fwrite(pcm, 2, nframes, f);
-    if (w != nframes) { fclose(f); return -1; }
-    fflush(f); fclose(f);
+    fclose(f);
     return 0;
 }
 
-static char *run_whisper(const char *wav_path, const char *model,
-                         const char *cli) {
+/* Run whisper-cli on a WAV file and return the transcript text (malloc'd).
+ * The .txt output goes to /tmp/wb_whisper_out.txt; we read it and clean up. */
+static char *run_whisper(const char *wav_path, const char *model_path,
+                         const char *cli_path) {
+    /* Build command. Use absolute paths. -nt = no timestamps (cleaner text).
+     * -of = output file prefix (without extension). */
     char cmd[2048];
     int n = snprintf(cmd, sizeof(cmd),
-        "\"%s\" -m \"%s\" -f \"%s\" -t 4 -nt -otxt -osrt -of /tmp/wb_whisper_out > /dev/null 2>&1",
-        cli, model, wav_path);
-    if (n < 0 || (size_t)n >= sizeof(cmd))
+             "\"%s\" -m \"%s\" -f \"%s\" -t 4 -nt -of /tmp/wb_whisper_out > /dev/null 2>&1",
+             cli_path, model_path, wav_path);
+    if (n < 0 || (size_t)n >= sizeof(cmd)) {
         return strdup("[command too long]");
+    }
 
-    fprintf(stderr, "wb_whisper: running: %s\n", cmd);
     int ret = system(cmd);
-    if (ret != 0) return strdup("[whisper-cli failed]");
+    if (ret != 0) {
+        return strdup("[whisper-cli failed]");
+    }
 
+    /* Read the .txt output */
     FILE *f = fopen("/tmp/wb_whisper_out.txt", "r");
     if (!f) {
-        f = fopen("/tmp/wb_whisper_out.vtt", "r");
-        if (!f) return strdup("[whisper output not found]");
+        return strdup("[whisper output not found]");
     }
+
     fseek(f, 0, SEEK_END);
     long len = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (len <= 0) { fclose(f); return strdup("[empty]"); }
+
+    if (len <= 0) {
+        fclose(f);
+        return strdup("[whisper returned empty]");
+    }
 
     char *text = malloc((size_t)len + 1);
-    if (!text) { fclose(f); return strdup("[malloc]"); }
-    size_t nr = fread(text, 1, (size_t)len, f);
-    text[nr] = '\0';
+    if (!text) {
+        fclose(f);
+        return strdup("[malloc failed]");
+    }
+
+    size_t nread = fread(text, 1, (size_t)len, f);
+    text[nread] = '\0';
     fclose(f);
 
-    while (nr > 0 && (text[nr-1]=='\n'||text[nr-1]=='\r'||text[nr-1]==' '))
-        text[--nr] = '\0';
+    /* Trim trailing whitespace */
+    while (nread > 0 && (text[nread-1] == '\n' || text[nread-1] == '\r' || text[nread-1] == ' '))
+        text[--nread] = '\0';
 
-    fprintf(stderr, "wb_whisper: transcript (%zu chars): \"%s\"\n", nr, text);
-
+    /* Clean up all temp output files */
     unlink("/tmp/wb_whisper_out.txt");
     unlink("/tmp/wb_whisper_out.vtt");
     unlink("/tmp/wb_whisper_out.srt");
@@ -105,19 +125,27 @@ static char *run_whisper(const char *wav_path, const char *model,
     unlink("/tmp/wb_whisper_out.csv");
     unlink("/tmp/wb_whisper_out.json");
     unlink("/tmp/wb_whisper_out.json.full");
+    unlink("/tmp/wb_whisper_out.words");
+    unlink("/tmp/wb_whisper_out.ass");
+
     return text;
 }
 
-wb_whisper_asr *wb_whisper_asr_create(const char *model,
-                                       const char *cli,
-                                       uint32_t sr) {
-    if (!model || !cli || sr == 0) return NULL;
+/* --- ASR API implementation (distiller-c11 pattern) --- */
+
+wb_whisper_asr *wb_whisper_asr_create(const char *model_path,
+                                       const char *cli_path,
+                                       uint32_t sample_rate) {
+    if (!model_path || !cli_path || sample_rate == 0) return NULL;
+
     wb_whisper_asr *a = calloc(1, sizeof(*a));
     if (!a) return NULL;
-    a->model_path = strdup(model);
-    a->cli_path = strdup(cli);
-    a->sample_rate = sr;
+
+    a->model_path = strdup(model_path);
+    a->cli_path = strdup(cli_path);
+    a->sample_rate = sample_rate;
     a->pcm_cap = 16384;
+
     return a;
 }
 
@@ -133,13 +161,15 @@ void wb_whisper_asr_free(wb_whisper_asr *a) {
 int wb_whisper_asr_feed(wb_whisper_asr *a, const int16_t *pcm,
                         size_t nframes) {
     if (!a || !pcm || nframes == 0) return -1;
+
     size_t need = a->pcm_nframes + nframes;
     if (need > a->pcm_cap) {
-        size_t nc = a->pcm_cap ? a->pcm_cap * 2 : 16384;
-        while (nc < need) nc *= 2;
-        int16_t *nb = realloc(a->pcm_buf, nc * sizeof(int16_t));
+        size_t ncap = a->pcm_cap ? a->pcm_cap * 2 : 16384;
+        while (ncap < need) ncap *= 2;
+        int16_t *nb = realloc(a->pcm_buf, ncap * sizeof(int16_t));
         if (!nb) return -1;
-        a->pcm_buf = nb; a->pcm_cap = nc;
+        a->pcm_buf = nb;
+        a->pcm_cap = ncap;
     }
     memcpy(a->pcm_buf + a->pcm_nframes, pcm, nframes * sizeof(int16_t));
     a->pcm_nframes += nframes;
@@ -148,24 +178,22 @@ int wb_whisper_asr_feed(wb_whisper_asr *a, const int16_t *pcm,
 
 char *wb_whisper_asr_transcribe(wb_whisper_asr *a) {
     if (!a || a->pcm_nframes == 0) return NULL;
-    fprintf(stderr, "wb_whisper: transcribing %zu frames...\n", a->pcm_nframes);
 
-    if (write_wav(WHISPER_TMP, a->pcm_buf, a->pcm_nframes, a->sample_rate) != 0)
+    /* Write temp WAV */
+    if (write_wav(WHISPER_TMP, a->pcm_buf, a->pcm_nframes, a->sample_rate) != 0) {
         return strdup("[wav write failed]");
-
-    FILE *vf = fopen(WHISPER_TMP, "rb");
-    if (vf) {
-        fseek(vf, 0, SEEK_END);
-        fprintf(stderr, "wb_whisper: temp WAV = %ld bytes\n", ftell(vf));
-        fclose(vf);
     }
 
+    /* Run whisper-cli */
     char *text = run_whisper(WHISPER_TMP, a->model_path, a->cli_path);
 
+    /* Clean up PCM buffer */
     free(a->pcm_buf);
     a->pcm_buf = NULL;
     a->pcm_nframes = 0;
     a->pcm_cap = 0;
+
+    /* Clean up temp WAV */
     unlink(WHISPER_TMP);
 
     a->last_transcript = text;
@@ -175,7 +203,9 @@ char *wb_whisper_asr_transcribe(wb_whisper_asr *a) {
 int wb_whisper_asr_reset(wb_whisper_asr *a) {
     if (!a) return -1;
     free(a->pcm_buf);
-    a->pcm_buf = a->pcm_nframes = a->pcm_cap = 0;
+    a->pcm_buf = NULL;
+    a->pcm_nframes = 0;
+    a->pcm_cap = 0;
     free(a->last_transcript);
     a->last_transcript = NULL;
     return 0;

@@ -1,10 +1,7 @@
-/* wb_whisper_test.c — C11 ASR slot test.
+/* wb_whisper_test.c — test the C11 ASR slot.
  *
- * Reads PCM from a file, feeds to the ASR slot, transcribes via whisper-cli,
- * and writes an SRT caption file. Demonstrates the full distiller-c11 ASR slot
- * pattern (feed PCM → transcribe → get text → burn captions).
- *
- * Build: cc -std=c11 -O2 -Wall -I. -o wb_whisper_test wb_whisper_test.c wb_whisper.c -lm
+ * Reads PCM from a file (extracted from audio via ffmpeg), feeds to ASR,
+ * transcribes via whisper-cli, writes SRT. Demonstrates the full pipeline.
  */
 
 #include "wb_whisper.h"
@@ -15,15 +12,23 @@
 static int write_srt(const char *path, const char *text, int duration_ms) {
     FILE *f = fopen(path, "w");
     if (!f) return -1;
-    fprintf(f, "1\n00:00:00,000 --> %02d:%02d:%02d,%03d\n%s\n",
-            duration_ms / 3600000, (duration_ms / 60000) % 60,
-            (duration_ms / 1000) % 60, duration_ms % 1000, text);
+    int num_segments = 1;
+    int seg_ms = duration_ms / num_segments;
+    for (int i = 0; i < num_segments; i++) {
+        int start = i * seg_ms;
+        int end = (i + 1) * seg_ms;
+        fprintf(f, "%d\n", i + 1);
+        fprintf(f, "%02d:%02d:%02d,%03d --> %02d:%02d:%02d,%03d\n",
+                start / 3600000, (start / 60000) % 60, (start / 1000) % 60, start % 1000,
+                end / 3600000, (end / 60000) % 60, (end / 1000) % 60, end % 1000);
+        fprintf(f, "%s\n\n", text);
+    }
     fclose(f);
     return 0;
 }
 
 int main(int argc, char **argv) {
-    const char *pcm_path = "/tmp/wb_jfk_pcm.bin";
+    const char *pcm_path = "/tmp/jfk.pcm";
     const char *srt_path = "/tmp/wb_whisper_caption.srt";
 
     if (argc > 1) pcm_path = argv[1];
@@ -34,8 +39,10 @@ int main(int argc, char **argv) {
     /* 1. Create ASR slot (distiller-c11 pattern) */
     wb_whisper_asr *asr = wb_whisper_asr_create(WHISPER_MODEL, WHISPER_CLI, WHISPER_SR);
     if (!asr) { printf("FAIL: create\n"); return 1; }
-    printf("[OK] ASR slot: model=%s cli=%s rate=%u Hz\n\n",
-           WHISPER_MODEL, WHISPER_CLI, WHISPER_SR);
+    printf("[OK] ASR slot created\n");
+    printf("  model: %s\n", WHISPER_MODEL);
+    printf("  cli:   %s\n", WHISPER_CLI);
+    printf("  rate:  %u Hz\n\n", WHISPER_SR);
 
     /* 2. Read PCM from file */
     FILE *f = fopen(pcm_path, "rb");
@@ -45,9 +52,9 @@ int main(int argc, char **argv) {
     fseek(f, 0, SEEK_SET);
     int16_t *pcm = malloc((size_t)sz);
     if (!pcm) { printf("FAIL: malloc\n"); fclose(f); wb_whisper_asr_free(asr); return 1; }
-    size_t nread = fread(pcm, (size_t)sz, 1, f);
+    size_t nread = fread(pcm, 1, (size_t)sz, f);
     fclose(f);
-    if (nread != 1) { printf("FAIL: fread\n"); free(pcm); wb_whisper_asr_free(asr); return 1; }
+    if (nread != (size_t)sz) { printf("FAIL: fread\n"); free(pcm); wb_whisper_asr_free(asr); return 1; }
     size_t nframes = sz / 2;
     printf("[OK] Read %zu frames (%ld bytes) from %s\n\n", nframes, sz, pcm_path);
 
@@ -76,7 +83,7 @@ int main(int argc, char **argv) {
         printf("FAIL: write_srt\n");
     }
 
-    /* 6. Show last transcript (owned by slot, don't free) */
+    /* 6. Show last transcript */
     printf("[OK] wb_whisper_asr_last(): \"%s\"\n\n", wb_whisper_asr_last(asr));
 
     /* 7. Cleanup — wb_whisper_asr_free frees the transcript too */
